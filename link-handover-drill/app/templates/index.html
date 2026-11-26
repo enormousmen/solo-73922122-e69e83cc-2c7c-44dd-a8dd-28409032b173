@@ -3,20 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>机房链路切换演练 · 备份流迁移沙盘</title>
+<title>链路切换 / 接收端停写演练沙盘</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
 <header>
   <h1>机房链路切换演练沙盘</h1>
   <p class="sub">
-    备份流 make-before-break 迁移 · 旧链排空后才放行新链 ·
-    新链未交付上限 <b>{{ cap }}</b> 包（满额仅暂停本流）·
-    超时回退旧链补发、丢弃新链迟到副本 · 按编号交付、每包恰好一次
+    两个确定性演练场景：make-before-break 链路迁移，以及接收端停写时的额度反压、
+    <b>4</b> 位共享缓冲与恢复补写。两个场景同页展示，也可用顶部按钮快速跳转；每个场景都按编号写/交付、每包恰好一次并附自检。
   </p>
 </header>
 
 <main>
+  <nav class="mode-tabs" aria-label="演练场景切换">
+    <button type="button" class="mode-tab active" data-mode="handover">链路切换演练</button>
+    <button type="button" class="mode-tab" data-mode="stall">接收端停写场景（额度 + 4 位共享缓冲）</button>
+  </nav>
+
+  <div id="handover-panel" class="mode-panel">
   <!-- ================= 控制面板 ================= -->
   <section class="card">
     <h2>① 参数设置</h2>
@@ -103,6 +108,135 @@
     <h2>⑥ 交付正确性自检</h2>
     <ul id="checks"></ul>
   </section>
+  </div><!-- /handover-panel -->
+
+  <div id="stall-panel" class="mode-panel">
+    <!-- ========== 接收端停写：控制面板 ========== -->
+    <section class="card">
+      <h2>接收端停写场景设置</h2>
+      <div class="presets">
+        {% for key, p in stall_presets.items() %}
+        <button type="button" class="stall-preset-btn" data-preset="{{ key }}">{{ p.label }}</button>
+        {% endfor %}
+      </div>
+      <form id="stall-form">
+        <div class="grid4">
+          <label>L1 / 流1 链路延时 (ms)
+            <input type="number" id="stall_delay_l1_ms" min="{{ delay_min }}" max="{{ delay_max }}" step="50" value="300" required>
+          </label>
+          <label>L2 / 流2 链路延时 (ms)
+            <input type="number" id="stall_delay_l2_ms" min="{{ delay_min }}" max="{{ delay_max }}" step="50" value="50" required>
+          </label>
+          <label>哪一路接收端停写
+            <select id="stall_stream">
+              <option value="1" selected>流 1（常驻 L1）</option>
+              <option value="2">流 2（常驻 L2）</option>
+            </select>
+          </label>
+          <label>每路报文数（1–50）
+            <input type="number" id="stall_packets" min="1" max="50" value="12" required>
+          </label>
+        </div>
+        <div class="grid4 stall-time-grid">
+          <label>开始停写时刻 (ms)
+            <input type="number" id="stall_start_ms" min="0" max="30000" step="50" value="{{ stall_defaults.start_ms }}" required>
+          </label>
+          <label>恢复写盘时刻 (ms，区间为 [开始, 恢复))
+            <input type="number" id="stall_end_ms" min="50" max="60000" step="50" value="{{ stall_defaults.end_ms }}" required>
+          </label>
+          <div class="stall-explain">
+            <b>额度/缓冲规则</b>
+            <span>接收端先发额度，额度通知沿原链路延时返回；额度发出即占 1 个缓冲位，写盘完成才释放。</span>
+            <span>两路均未写完时每路最多占 3 位，给另一路留 1 位；一路写完后剩余流可用满 {{ stall_buffer_cap }} 位。</span>
+          </div>
+        </div>
+        <div class="actions">
+          <button type="submit" class="primary" id="stall-run-btn">试跑停写与恢复</button>
+          <button type="button" id="stall-replay-btn" disabled>↺ 重新播放</button>
+          <span class="speed">
+            播放速度
+            <button type="button" class="stall-speed-btn" data-speed="1">1×</button>
+            <button type="button" class="stall-speed-btn active" data-speed="4">4×</button>
+            <button type="button" class="stall-speed-btn" data-speed="10">10×</button>
+            <button type="button" class="stall-speed-btn" data-speed="0">瞬时</button>
+          </span>
+        </div>
+        <p id="stall-form-error" class="error" hidden></p>
+      </form>
+    </section>
+
+    <!-- ========== 总览 / 缓冲 ========== -->
+    <section class="card" id="stall-overview-card" hidden>
+      <h2>停写总览与共享缓冲</h2>
+      <div class="grid4" id="stall-overview"></div>
+      <div class="progress-wrap">
+        <div class="progress" id="stall-progress"></div>
+      </div>
+      <small class="muted">虚拟时间 <span id="stall-clock">0 ms</span> / <span id="stall-clock-total">—</span>
+        ｜ 共享缓冲：<span id="stall-cap-meter">0/{{ stall_buffer_cap }}</span>
+        ｜ 当前状态：<span id="stall-status">—</span></small>
+
+      <div class="buffer-panel">
+        <div class="slots" id="stall-slots" aria-label="四个共享缓冲位"></div>
+        <div class="buffer-bar"><div class="buffer-fill" id="stall-buffer-fill"></div></div>
+        <div class="buffer-chart-wrap">
+          <div class="buffer-chart" id="stall-buffer-chart" aria-label="缓冲占用历史时间线"></div>
+          <div class="chart-axis"><span>0ms</span><span>每个竖条 = 一个 tick；蓝色流1、橙色流2，红框刻度位于停写区间</span><span id="buffer-chart-end">—</span></div>
+        </div>
+        <p class="muted" id="stall-fairness"></p>
+      </div>
+    </section>
+
+    <!-- ========== 两路写盘时间 ========== -->
+    <section class="card" id="stall-writes-card" hidden>
+      <h2>两路写盘时间（色块出现即写盘完成，标注编号与时间）</h2>
+      <div id="stall-write-timelines"></div>
+    </section>
+
+    <!-- ========== 额度与报文泳道 ========== -->
+    <section class="card" id="stall-lanes-card" hidden>
+      <h2>额度通知与报文传送（◇=额度，■=报文；均按所在链路延时移动）</h2>
+      <div id="stall-lanes"></div>
+      <div class="legend">
+        <span><i class="diamond credit l1"></i>L1 额度通知（接收端→发送端）</span>
+        <span><i class="diamond credit l2"></i>L2 额度通知</span>
+        <span><i class="dot l1"></i>L1 报文（发送端→接收端）</span>
+        <span><i class="dot l2"></i>L2 报文</span>
+        <span><i class="dot waiting"></i>已到接收端、等待写盘/恢复</span>
+        <span><i class="dot written"></i>已写盘并释放缓冲位</span>
+      </div>
+    </section>
+
+    <!-- ========== 逐包时间 ========== -->
+    <section class="card" id="stall-table-card" hidden>
+      <details>
+        <summary>逐包时间与占槽时长（额度发出 → 写盘完成）</summary>
+        <div class="table-wrap">
+          <table id="stall-packet-table">
+            <thead>
+              <tr>
+                <th>流</th><th>编号</th><th>链路</th><th>额度发出</th><th>额度到发送端</th>
+                <th>报文发出</th><th>报文到接收端</th><th>写盘完成</th><th>占槽时长</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+
+    <!-- ========== 事件 ========== -->
+    <section class="card" id="stall-log-card" hidden>
+      <h2>额度 / 缓冲 / 写盘事件时间线</h2>
+      <div id="stall-log" class="log stall-log"></div>
+    </section>
+
+    <!-- ========== 自检 ========== -->
+    <section class="card" id="stall-checks-card" hidden>
+      <h2>停写场景正确性自检</h2>
+      <ul id="stall-checks"></ul>
+    </section>
+  </div><!-- /stall-panel -->
 </main>
 
 <footer>
@@ -112,7 +246,10 @@
 <script>
 window.PRESETS = {{ presets | tojson }};
 window.NEW_LINK_CAP = {{ cap }};
+window.STALL_PRESETS = {{ stall_presets | tojson }};
+window.STALL_BUFFER_CAP = {{ stall_buffer_cap }};
 </script>
 <script src="{{ url_for('static', filename='app.js') }}"></script>
+<script src="{{ url_for('static', filename='stall.js') }}"></script>
 </body>
 </html>
